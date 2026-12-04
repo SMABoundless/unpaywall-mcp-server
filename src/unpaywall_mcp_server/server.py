@@ -10,7 +10,12 @@ Unpaywall API docs: https://unpaywall.org/products/api
 
 import os
 from typing import Optional
-from mcp.server.fastmcp import FastMCP
+try:
+    # mcp 2.x renamed FastMCP to MCPServer
+    from mcp.server.mcpserver import MCPServer as FastMCP
+except ImportError:
+    # mcp 1.x
+    from mcp.server.fastmcp import FastMCP
 import httpx
 
 # ── Configuration ──────────────────────────────────────────────────────────
