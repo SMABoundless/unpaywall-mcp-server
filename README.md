@@ -48,6 +48,8 @@ Unpaywall gives an author as one string, as the publisher wrote it (`Heather Piw
 
 Unpaywall requires an email address as your API identifier (no API key needed). See the [Unpaywall API docs](https://unpaywall.org/products/api).
 
+The address is sent to Unpaywall with each request and nowhere else. The server's log shows each request with `email=[removed]` in place of the address, and an error message shown to you has it taken out too.
+
 ### 2. Install
 
 ```bash
