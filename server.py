@@ -9,6 +9,9 @@ Unpaywall API docs: https://unpaywall.org/products/api
 """
 
 import os
+import pathlib
+import re
+from importlib.metadata import PackageNotFoundError, version as _installed_version
 from typing import Optional
 try:
     # mcp 2.x renamed FastMCP to MCPServer
@@ -23,7 +26,58 @@ import httpx
 EMAIL = os.environ.get("UNPAYWALL_EMAIL", "")
 BASE_URL = "https://api.unpaywall.org/v2"
 
-mcp = FastMCP("Unpaywall")
+PACKAGE = "unpaywall-mcp-server"
+
+
+def _checkout_version(folder: pathlib.Path) -> Optional[str]:
+    """The version in this project's pyproject.toml in `folder`, or None.
+
+    Another project's pyproject.toml is not ours to read a version from.
+    """
+    try:
+        text = (folder / "pyproject.toml").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    table = re.search(r"(?ms)^\[project\]$(.*?)^\[", text + "\n[")
+    if not table or not re.search(rf'(?m)^name\s*=\s*"{re.escape(PACKAGE)}"\s*$', table.group(1)):
+        return None
+    found = re.search(r'(?m)^version\s*=\s*"([^"]+)"\s*$', table.group(1))
+    return found.group(1) if found else None
+
+
+def _server_version() -> str:
+    """This server's version, as it reports it to a client.
+
+    A checkout says it in pyproject.toml: beside this file for server.py at the
+    root, two folders up for the package under src/. An installed package has
+    no pyproject.toml near it and is asked through its metadata.
+    """
+    here = pathlib.Path(__file__).resolve().parent
+    for folder in (here, here.parent, here.parent.parent):
+        found = _checkout_version(folder)
+        if found:
+            return found
+    try:
+        return _installed_version(PACKAGE)
+    except PackageNotFoundError:
+        return "unknown"
+
+
+def _create_server() -> FastMCP:
+    """The server, reporting its own version.
+
+    Left alone, mcp 2.x reports an empty version and mcp 1.x reports the SDK's.
+    """
+    try:
+        return FastMCP("Unpaywall", version=_server_version())
+    except TypeError:
+        # mcp 1.x takes no version
+        server = FastMCP("Unpaywall")
+        server._mcp_server.version = _server_version()
+        return server
+
+
+mcp = _create_server()
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
