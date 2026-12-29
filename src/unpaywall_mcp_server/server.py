@@ -9,6 +9,7 @@ Unpaywall API docs: https://unpaywall.org/products/api
 """
 
 import html
+import logging
 import os
 import pathlib
 import re
@@ -81,6 +82,45 @@ def _create_server() -> FastMCP:
 
 
 mcp = _create_server()
+
+
+# ── The email address stays out of what the server writes ─────────────────
+#
+# Unpaywall takes the email address in the address of every request. httpx
+# logs that address, the MCP SDK sends the log to stderr, and Claude Desktop
+# keeps stderr in a log file, so the email address was written there with
+# every lookup and search. The request is still logged, without it.
+
+_EMAIL_IN_ADDRESS = re.compile(r"([?&]email=)[^&\s\"'<>]*", re.IGNORECASE)
+_EMAIL_REMOVED = "[removed]"
+
+
+def _without_email(text: str) -> str:
+    """The text without the email address of a request, in the address or on its own."""
+    text = _EMAIL_IN_ADDRESS.sub(rf"\1{_EMAIL_REMOVED}", text)
+    if "@" in EMAIL:
+        for written in (EMAIL, urllib.parse.quote(EMAIL, safe=""), urllib.parse.quote_plus(EMAIL)):
+            text = text.replace(written, _EMAIL_REMOVED)
+    return text
+
+
+class _EmailFilter(logging.Filter):
+    """Takes the email address out of a log record before it is written."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            # Not a record this can read: written as it is
+            return True
+        cleaned = _without_email(message)
+        if cleaned != message:
+            record.msg, record.args = cleaned, None
+        return True
+
+
+# httpx is what writes the request line
+logging.getLogger("httpx").addFilter(_EmailFilter())
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -725,10 +765,10 @@ async def unpaywall_lookup(doi: str) -> str:
         _forget_results()
         if e.response.status_code == 404:
             return f"DOI not found: {doi}"
-        return f"Unpaywall API error: {e.response.status_code} — {e.response.text}"
+        return _without_email(f"Unpaywall API error: {e.response.status_code} — {e.response.text}")
     except Exception as e:
         _forget_results()
-        return f"Error: {str(e)}"
+        return _without_email(f"Error: {str(e)}")
 
 
 @mcp.tool()
@@ -778,10 +818,10 @@ async def unpaywall_search(
     except httpx.HTTPStatusError as e:
         # The search failed, so "export those" must not hand over the results before it
         _forget_results()
-        return f"Unpaywall API error: {e.response.status_code} — {e.response.text}"
+        return _without_email(f"Unpaywall API error: {e.response.status_code} — {e.response.text}")
     except Exception as e:
         _forget_results()
-        return f"Error: {str(e)}"
+        return _without_email(f"Error: {str(e)}")
 
 
 @mcp.tool()
