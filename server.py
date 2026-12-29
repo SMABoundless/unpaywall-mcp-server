@@ -8,9 +8,11 @@ for scholarly articles, search by title, and export citations.
 Unpaywall API docs: https://unpaywall.org/products/api
 """
 
+import html
 import os
 import pathlib
 import re
+import unicodedata
 from importlib.metadata import PackageNotFoundError, version as _installed_version
 from typing import Optional
 try:
@@ -220,75 +222,213 @@ def _format_lookup(data: dict) -> str:
     return output
 
 
+# ── Export helpers ─────────────────────────────────────────────────────────
+
+# Tags that end a line or paragraph; the text on either side needs a space
+_BLOCK_TAG = re.compile(r"</?(?:jats:)?(?:p|title|sec|list|list-item|break|br|disp-formula)\b[^<>]*>", re.IGNORECASE)
+# A letter must follow "<", so "p < 0.05 and x > 3" is left alone
+_TAG = re.compile(r"</?[a-z][^<>]*>", re.IGNORECASE)
+# Tags that arrive written as entities ("&lt;i&gt;"): known names only, as the rest is text
+_ESCAPED_TAG = re.compile(r"</?(?:i|b|u|em|strong|sub|sup|scp|italic|bold)\s*/?>", re.IGNORECASE)
+
+
+def _plain_text(value) -> str:
+    """One line of plain text: no tags, no entities, no line breaks.
+
+    RIS is read line by line, so a line break inside a value corrupts the record.
+    """
+    text = _TAG.sub("", _BLOCK_TAG.sub(" ", str(value or "")))
+    # Twice, because some records hold "&amp;amp;"
+    text = html.unescape(html.unescape(text))
+    # Tags that were written as entities have only now become tags
+    return " ".join(_ESCAPED_TAG.sub("", _BLOCK_TAG.sub(" ", text)).split())
+
+
+def _export_authors(data: dict) -> list[tuple[str, str]]:
+    """The authors of a record as (family name, given name) pairs, in plain text.
+
+    A comma at either end of a part is dropped: the exports put their own
+    between the parts, and BibTeX refuses a name that ends in one.
+    """
+    people = []
+    for a in (data.get("z_authors") or []):
+        if not isinstance(a, dict):
+            continue
+        family, given = (_plain_text(a.get(part)).strip(", ") for part in ("family", "given"))
+        if family or given:
+            people.append((family, given))
+    return people
+
+
 def _result_to_ris(data: dict) -> str:
     """Convert an Unpaywall record to RIS format."""
     genre = (data.get("genre") or "").lower()
     ris_type = "JOUR" if "journal" in genre else "GEN"
     lines = [f"TY  - {ris_type}"]
 
-    if data.get("title"):
-        lines.append(f"TI  - {data['title']}")
+    def add(tag: str, value) -> None:
+        text = _plain_text(value)
+        if text:
+            lines.append(f"{tag}  - {text}")
 
-    for a in (data.get("z_authors") or []):
-        given = a.get("given", "")
-        family = a.get("family", "")
-        name = f"{family}, {given}".strip(", ") if family else given
-        if name:
-            lines.append(f"AU  - {name}")
-
-    if data.get("journal_name"):
-        lines.append(f"JO  - {data['journal_name']}")
-    if data.get("year"):
-        lines.append(f"PY  - {data['year']}")
-    if data.get("doi"):
-        lines.append(f"DO  - {data['doi']}")
-    if data.get("publisher"):
-        lines.append(f"PB  - {data['publisher']}")
-    if data.get("journal_issns"):
-        lines.append(f"SN  - {data['journal_issns']}")
+    add("TI", data.get("title"))
+    for family, given in _export_authors(data):
+        add("AU", f"{family}, {given}" if family and given else family or given)
+    add("JO", data.get("journal_name"))
+    add("PY", data.get("year"))
+    add("DO", data.get("doi"))
+    add("PB", data.get("publisher"))
+    add("SN", data.get("journal_issns"))
 
     best = data.get("best_oa_location") or {}
-    url = best.get("url_for_pdf") or best.get("url_for_landing_page") or ""
-    if url:
-        lines.append(f"UR  - {url}")
+    add("UR", best.get("url_for_pdf") or best.get("url_for_landing_page"))
 
     lines.append("ER  - ")
     return "\n".join(lines)
 
 
-def _result_to_bibtex(data: dict) -> str:
-    """Convert an Unpaywall record to BibTeX format."""
+# What LaTeX reads as a command or a marker, and what to write in its place
+_BIBTEX_ESCAPES = {
+    "\\": r"\textbackslash{}",
+    "{": r"\{",
+    "}": r"\}",
+    "&": r"\&",
+    "%": r"\%",
+    "$": r"\$",
+    "#": r"\#",
+    "_": r"\_",
+    "~": r"\textasciitilde{}",
+    "^": r"\textasciicircum{}",
+}
+
+_LONE_BRACES = {"{": r"\textbraceleft{}", "}": r"\textbraceright{}"}
+
+
+def _lone_braces(text: str) -> set:
+    r"""The positions of the braces in a text that have no partner.
+
+    BibTeX counts braces even after a backslash, so "\{" on its own would leave
+    the field open and "\}" would close it early: either way the rest of the
+    file is misread.
+    """
+    lone, opened = set(), []
+    for i, c in enumerate(text):
+        if c == "{":
+            opened.append(i)
+        elif c == "}":
+            if opened:
+                opened.pop()
+            else:
+                lone.add(i)
+    lone.update(opened)
+    return lone
+
+
+def _bibtex_escape(text: str) -> str:
+    r"""Text made safe for a BibTeX field.
+
+    Paired braces become \{ and \}; a brace with no partner becomes a command.
+    """
+    lone = _lone_braces(text)
+    return "".join(_LONE_BRACES[c] if i in lone else _BIBTEX_ESCAPES.get(c, c) for i, c in enumerate(text))
+
+
+def _bibtex_verbatim(text: str) -> str:
+    """A DOI for a BibTeX field.
+
+    LaTeX packages read this field as it stands, so nothing in it is escaped.
+    BibTeX still counts its braces, though, and one with no partner would leave
+    the field open or close it early. Such a brace is written as %7B or %7D,
+    the way a web address writes a brace, so a link made from the field still
+    leads to the same place.
+    """
+    lone = _lone_braces(text)
+    return "".join(("%7B" if c == "{" else "%7D") if i in lone else c for i, c in enumerate(text))
+
+
+def _bibtex_name(family: str, given: str) -> str:
+    """"Family, Given" for a BibTeX author field.
+
+    A part that holds the word "and" is braced: BibTeX would otherwise read it
+    as the join between two authors.
+    """
+    parts = [_bibtex_escape(p) for p in (family, given) if p]
+    return ", ".join(f"{{{p}}}" if re.search(r"(?:^|\s)and(?:\s|$)", p, re.IGNORECASE) else p for p in parts)
+
+
+# Letters that do not decompose into a plain letter and an accent
+_ASCII_LETTERS = str.maketrans({
+    "ß": "ss", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE", "ø": "o", "Ø": "O",
+    "ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "ð": "d", "Ð": "D", "þ": "th", "Þ": "Th", "ı": "i",
+})
+
+
+def _ascii_letters(text: str) -> str:
+    """The plain letters and digits of a text, for a citation key."""
+    decomposed = unicodedata.normalize("NFKD", text.translate(_ASCII_LETTERS))
+    return re.sub(r"[^A-Za-z0-9]", "", decomposed)
+
+
+def _key_suffix(n: int) -> str:
+    """a, b, … z, aa, ab, …"""
+    s = ""
+    while n >= 0:
+        s = chr(97 + n % 26) + s
+        n = n // 26 - 1
+    return s
+
+
+def _bibtex_keys(records: list[dict]) -> list[str]:
+    """A citation key for each record: first author's family name and year, "Piwowar2018".
+
+    Only plain letters and digits go in, because a comma, a brace or a space in
+    a key breaks the entry it heads. A record without a year gets "nd", and one
+    without a usable name "unknown". No two keys are the same whatever their
+    case (BibTeX does not tell "Lee2020" from "lee2020", and drops the second
+    of a pair): one that is taken gets a, b, c… after it.
+    """
+    used: set[str] = set()
+    keys = []
+    for data in records:
+        people = _export_authors(data)
+        family = people[0][0] or people[0][1] if people else ""
+        year = _ascii_letters(str(data.get("year") or ""))
+        base = (_ascii_letters(family)[:40] or "unknown") + (year or "nd")
+        key, n = base, 0
+        while key.lower() in used:
+            key = base + _key_suffix(n)
+            n += 1
+        used.add(key.lower())
+        keys.append(key)
+    return keys
+
+
+def _result_to_bibtex(data: dict, key: Optional[str] = None) -> str:
+    """Convert an Unpaywall record to BibTeX format.
+
+    `key` is the entry's citation key; left out, it is the record's own (see
+    _bibtex_keys). A file of several records passes each one's key, so that no
+    two entries share one.
+    """
+    if key is None:
+        key = _bibtex_keys([data])[0]
     genre = (data.get("genre") or "").lower()
     bib_type = "article" if "journal" in genre else "misc"
 
-    authors_raw = data.get("z_authors") or []
-    first_family = "unknown"
-    if authors_raw and authors_raw[0].get("family"):
-        first_family = authors_raw[0]["family"].replace(" ", "")
-    year = data.get("year", "nd")
-    key = f"{first_family}{year}"
-
-    author_names = []
-    for a in authors_raw:
-        given = a.get("given", "")
-        family = a.get("family", "")
-        name = f"{family}, {given}".strip(", ") if family else given
-        if name:
-            author_names.append(name)
+    authors = [_bibtex_name(family, given) for family, given in _export_authors(data)]
+    fields = [
+        ("title", _bibtex_escape(_plain_text(data.get("title")))),
+        ("author", " and ".join(authors)),
+        ("journal", _bibtex_escape(_plain_text(data.get("journal_name")))),
+        ("year", _bibtex_escape(_plain_text(data.get("year")))),
+        ("doi", _bibtex_verbatim(_plain_text(data.get("doi")))),
+        ("publisher", _bibtex_escape(_plain_text(data.get("publisher")))),
+    ]
 
     lines = [f"@{bib_type}{{{key},"]
-    if data.get("title"):
-        lines.append(f"  title = {{{data['title']}}},")
-    if author_names:
-        lines.append(f"  author = {{{' and '.join(author_names)}}},")
-    if data.get("journal_name"):
-        lines.append(f"  journal = {{{data['journal_name']}}},")
-    if year != "nd":
-        lines.append(f"  year = {{{year}}},")
-    if data.get("doi"):
-        lines.append(f"  doi = {{{data['doi']}}},")
-    if data.get("publisher"):
-        lines.append(f"  publisher = {{{data['publisher']}}},")
+    for name, value in fields:
+        if value:
+            lines.append(f"  {name} = {{{value}}},")
     lines.append("}")
     return "\n".join(lines)
 
@@ -378,6 +518,8 @@ async def unpaywall_export_ris() -> str:
     """
     Export the most recent unpaywall_lookup or unpaywall_search results as RIS format.
     Save output as a .ris file and import into Zotero: File -> Import.
+
+    Each value is written on one line, without HTML tags or entities.
     """
     if not _last_results:
         return "No results to export. Run unpaywall_lookup or unpaywall_search first."
@@ -390,10 +532,16 @@ async def unpaywall_export_ris() -> str:
 async def unpaywall_export_bibtex() -> str:
     """
     Export the most recent unpaywall_lookup or unpaywall_search results as BibTeX format.
+
+    Characters LaTeX reads as commands (&, %, _, #, $ and braces) are escaped.
+    Each entry has its own citation key: the first author's family name and
+    the year ("Piwowar2018"), with a, b, c… added where two would be the same.
     """
     if not _last_results:
         return "No results to export. Run unpaywall_lookup or unpaywall_search first."
-    records = [_result_to_bibtex(doc) for doc in _last_results]
+    # Each entry gets its own key: two with the same key and BibTeX keeps only the first
+    keys = _bibtex_keys(_last_results)
+    records = [_result_to_bibtex(doc, key) for doc, key in zip(_last_results, keys)]
     count = len(records)
     return f"BibTeX Export ({count} records):\n\n" + "\n\n".join(records)
 
