@@ -13,6 +13,12 @@ Built with [FastMCP](https://github.com/modelcontextprotocol/python-sdk).
 | `unpaywall_export_ris` | Export results as RIS (for Zotero, EndNote, etc.) |
 | `unpaywall_export_bibtex` | Export results as BibTeX |
 
+### Exports
+
+- **BibTeX:** characters LaTeX reads as commands (`&`, `%`, `_`, `#`, `$` and braces) are escaped, so a journal such as "Science & Education" no longer stops a LaTeX run. A DOI is written as it stands.
+- **Citation keys:** each entry has its own key, the first author's family name and the year in plain letters and digits (`Piwowar2018`). Entries that would share a key get `a`, `b`, `c`… after it, because BibTeX keeps only the first of two entries with the same key.
+- **RIS and BibTeX:** every value is written on one line, without HTML tags (`<i>`) or entities (`&amp;`).
+
 ## What you get
 
 - Open-access status and OA type (gold, green, hybrid, bronze)
