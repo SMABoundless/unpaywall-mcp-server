@@ -616,6 +616,16 @@ def _result_to_bibtex(data: dict, key: Optional[str] = None) -> str:
 _last_results: list = []
 
 
+def _forget_results() -> None:
+    """Forget the most recent results, after a lookup or a search that failed.
+
+    An export then has nothing to hand over, where it would have passed off
+    the records of an earlier lookup or search as this one's.
+    """
+    global _last_results
+    _last_results = []
+
+
 # ── Tools ─────────────────────────────────────────────────────────────────
 
 @mcp.tool()
@@ -635,10 +645,13 @@ async def unpaywall_lookup(doi: str) -> str:
         _last_results = [data]
         return _format_lookup(data)
     except httpx.HTTPStatusError as e:
+        # Without a record, "export it" must not hand over the lookup or search before this one
+        _forget_results()
         if e.response.status_code == 404:
             return f"DOI not found: {doi}"
         return f"Unpaywall API error: {e.response.status_code} — {e.response.text}"
     except Exception as e:
+        _forget_results()
         return f"Error: {str(e)}"
 
 
@@ -670,6 +683,7 @@ async def unpaywall_search(
         elapsed = data.get("elapsed_seconds", "")
 
         docs = [r.get("response", {}) for r in results]
+        # A search that finds nothing leaves nothing to export either
         _last_results = docs
 
         if not docs:
@@ -686,8 +700,11 @@ async def unpaywall_search(
         )
         return header + formatted
     except httpx.HTTPStatusError as e:
+        # The search failed, so "export those" must not hand over the results before it
+        _forget_results()
         return f"Unpaywall API error: {e.response.status_code} — {e.response.text}"
     except Exception as e:
+        _forget_results()
         return f"Error: {str(e)}"
 
 
@@ -698,6 +715,8 @@ async def unpaywall_export_ris() -> str:
     Save output as a .ris file and import into Zotero: File -> Import.
 
     Each value is written on one line, without HTML tags or entities.
+    After a lookup or a search that failed or found nothing, there is nothing
+    to export: earlier results are not kept.
     """
     if not _last_results:
         return "No results to export. Run unpaywall_lookup or unpaywall_search first."
@@ -714,6 +733,8 @@ async def unpaywall_export_bibtex() -> str:
     Characters LaTeX reads as commands (&, %, _, #, $ and braces) are escaped.
     Each entry has its own citation key: the first author's family name and
     the year ("Piwowar2018"), with a, b, c… added where two would be the same.
+    After a lookup or a search that failed or found nothing, there is nothing
+    to export: earlier results are not kept.
     """
     if not _last_results:
         return "No results to export. Run unpaywall_lookup or unpaywall_search first."
