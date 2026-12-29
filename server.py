@@ -13,6 +13,7 @@ import os
 import pathlib
 import re
 import unicodedata
+import urllib.parse
 from importlib.metadata import PackageNotFoundError, version as _installed_version
 from typing import Optional
 try:
@@ -92,6 +93,75 @@ async def _get(url: str, params: dict = None) -> dict:
         resp = await client.get(url, params=p)
         resp.raise_for_status()
         return resp.json()
+
+
+# ── DOIs ───────────────────────────────────────────────────────────────────
+#
+# A DOI goes into the address of the request, so it is read and checked first.
+# Left as typed, "?" would start a query, "#" would cut the DOI short, ".."
+# would lead to another address of the API, and nothing at all would ask for
+# the API's front page and show it as a record.
+# Read the way the Crossref MCP App reads a DOI (server/services/dois.ts there).
+
+# A DOI: "10.", a registrant code, a slash, then anything
+_DOI_SHAPE = re.compile(r"10\.[0-9]{4,9}/\S+")
+_DOI_ADDRESS = re.compile(r"^(?:https?://)?(?:dx\.)?doi\.org/", re.IGNORECASE)
+_DOI_LABEL = re.compile(r"^doi:\s*", re.IGNORECASE)
+_PERCENT_CODE = re.compile(r"%[0-9a-f]{2}", re.IGNORECASE)
+_PERCENT_ALONE = re.compile(r"%(?![0-9a-f]{2})", re.IGNORECASE)
+# Characters a path may hold as they are. The rest ("?", "#", "%", and those
+# no address can hold) are sent as codes; the slash is kept.
+_PATH_SAFE = "/!$&'()*+,;=:@"
+
+
+def _trimmed(value: str) -> str:
+    """Without the space around it, or the byte-order mark a copied text can start with."""
+    return value.strip().strip("\ufeff").strip()
+
+
+def _percent_decoded(value: str) -> str:
+    """A URL-encoded value decoded, or left as it is when it does not decode cleanly."""
+    if _PERCENT_ALONE.search(value):
+        return value
+    try:
+        return urllib.parse.unquote(value, errors="strict")
+    except UnicodeDecodeError:
+        return value
+
+
+def _normalize_doi(text) -> Optional[str]:
+    """A DOI in its bare form, or None when the text is not shaped like a DOI.
+
+    Accepts a doi.org or dx.doi.org address, "doi:" before it, angle brackets
+    around it, URL-encoding and surrounding space.
+    """
+    value = _trimmed(str(text if text is not None else ""))
+    value = re.sub(r"^<|>$", "", value)
+    value = _DOI_ADDRESS.sub("", value)
+    value = _DOI_LABEL.sub("", value)
+    if _PERCENT_CODE.search(value):
+        value = _percent_decoded(value)
+    value = _trimmed(value)
+    if not _DOI_SHAPE.fullmatch(value):
+        return None
+    # "." and ".." between slashes point to another address, not to a DOI
+    if any(part in (".", "..") for part in value.split("/")):
+        return None
+    return value
+
+
+def _doi_path(doi: str) -> str:
+    """A DOI as it goes in the address: whatever could end the path or start a query is encoded."""
+    return urllib.parse.quote(doi, safe=_PATH_SAFE)
+
+
+def _not_a_doi(text) -> str:
+    """The reply to a lookup whose DOI is not shaped like one."""
+    shown = " ".join(str(text if text is not None else "").split())[:200]
+    return (
+        f'Not a DOI: "{shown}". A DOI starts with "10." and has a slash, as in 10.1038/nature12373; '
+        'a doi.org address or "doi:" before it is fine.'
+    )
 
 
 def _get_authors(data: dict) -> str:
@@ -637,11 +707,17 @@ async def unpaywall_lookup(doi: str) -> str:
     all OA locations, journal info, authors, and publication details.
 
     Args:
-        doi: The DOI to look up (e.g. "10.1038/nature12373")
+        doi: The DOI to look up (e.g. "10.1038/nature12373"). A doi.org
+            address or "doi:" before it is fine.
     """
     global _last_results
+    found = _normalize_doi(doi)
+    if found is None:
+        # Refused before anything is asked of Unpaywall, so the results stay as they were
+        return _not_a_doi(doi)
+    doi = found
     try:
-        data = await _get(f"{BASE_URL}/{doi}")
+        data = await _get(f"{BASE_URL}/{_doi_path(doi)}")
         _last_results = [data]
         return _format_lookup(data)
     except httpx.HTTPStatusError as e:

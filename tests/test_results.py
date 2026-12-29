@@ -88,13 +88,13 @@ class ResultsForExportTest(unittest.TestCase):
         for name, failure in FAILURES.items():
             with self.subTest(failure=name):
                 server._last_results = [record()]
-                reply = run(server.unpaywall_lookup, "10.1/x", answer=failure)
+                reply = run(server.unpaywall_lookup, "10.1234/x", answer=failure)
                 self.assertRegex(reply, r"^(Unpaywall API error|Error)")
                 self.assert_nothing_to_export()
 
     def test_a_doi_that_is_not_found_leaves_nothing_to_export(self):
-        reply = run(server.unpaywall_lookup, "10.1/missing", answer=refused(404))
-        self.assertEqual(reply, "DOI not found: 10.1/missing")
+        reply = run(server.unpaywall_lookup, "10.1234/missing", answer=refused(404))
+        self.assertEqual(reply, "DOI not found: 10.1234/missing")
         self.assert_nothing_to_export()
 
     def test_a_search_that_finds_nothing_leaves_nothing_to_export(self):
@@ -109,7 +109,7 @@ class ResultsForExportTest(unittest.TestCase):
         self.assert_nothing_to_export()
 
     def test_a_lookup_replaces_the_search_before_it(self):
-        run(server.unpaywall_lookup, "10.1/c", answer=record(doi="10.1/c", title="Looked up"))
+        run(server.unpaywall_lookup, "10.1234/c", answer=record(doi="10.1234/c", title="Looked up"))
         ris, bibtex = exports()
         self.assertIn("RIS Export (1 records)", ris)
         self.assertIn("TI  - Looked up", ris)
