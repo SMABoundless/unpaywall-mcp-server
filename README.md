@@ -13,6 +13,10 @@ Built with [FastMCP](https://github.com/modelcontextprotocol/python-sdk).
 | `unpaywall_export_ris` | Export results as RIS (for Zotero, EndNote, etc.) |
 | `unpaywall_export_bibtex` | Export results as BibTeX |
 
+### DOIs
+
+`unpaywall_lookup` takes a DOI as people paste it: bare (`10.1038/nature12373`), as a doi.org address, or with `doi:` before it. Text that is not shaped like a DOI is refused, and nothing is asked of Unpaywall. A character such as `?` or `#` in a DOI is sent encoded, so it stays part of the DOI.
+
 ### Exports
 
 - **BibTeX:** characters LaTeX reads as commands (`&`, `%`, `_`, `#`, `$` and braces) are escaped, so a journal such as "Science & Education" no longer stops a LaTeX run. A DOI is written as it stands.
