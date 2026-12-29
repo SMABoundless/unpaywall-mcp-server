@@ -95,13 +95,21 @@ async def _get(url: str, params: dict = None) -> dict:
 
 
 def _get_authors(data: dict) -> str:
-    """Extract author names from an Unpaywall record."""
+    """The authors of an Unpaywall record, for showing with a result.
+
+    Older records give a family and a given name; newer ones give the name as
+    one string ("raw_author_name"), which is shown as it is written.
+    """
     authors = data.get("z_authors") or []
     names = []
     for a in authors:
-        given = a.get("given", "")
-        family = a.get("family", "")
+        if not isinstance(a, dict):
+            continue
+        given = a.get("given") or ""
+        family = a.get("family") or ""
         name = f"{family}, {given}".strip(", ") if family else given
+        if not name:
+            name = " ".join(str(a.get("raw_author_name") or "").split())
         if name:
             names.append(name)
     return "; ".join(names) if names else "Unknown"
@@ -244,9 +252,160 @@ def _plain_text(value) -> str:
     return " ".join(_ESCAPED_TAG.sub("", _BLOCK_TAG.sub(" ", text)).split())
 
 
-def _export_authors(data: dict) -> list[tuple[str, str]]:
-    """The authors of a record as (family name, given name) pairs, in plain text.
+# ── Authors' names ─────────────────────────────────────────────────────────
+#
+# Unpaywall now gives an author as one string, as the publisher wrote it
+# ("raw_author_name"): "Heather Piwowar", "Groth P", "van Vuuren, Mark" and
+# whole group names all occur. Older records give a family and a given name.
+# RIS and BibTeX want the family name first, and a group kept whole.
+# Splitting a name is a judgement, and it is wrong for some names: a family
+# name of two words with no comma ("Federico García Lorca"), and a group whose
+# name has none of the words below.
+# The same rules as the OpenAlex MCP App (server/services/names.ts there),
+# which reads the same strings.
 
+# A letter or a digit, as a character class without its brackets
+_WORD_CHAR = r"[^\W_]"
+# Words that mark a group. Whole words only: "Studyvin" is a person.
+_GROUP_WORDS = re.compile(
+    rf"(?<!{_WORD_CHAR})(?:groups?|grp|consorti(?:um|a)|collaborat(?:ions?|ives?|ors)|investigators|network|committee"
+    r"|council|teams?|task ?force|working party|initiative|alliance|societ(?:y|ies)|association|foundation|federation"
+    r"|organi[sz]ations?|commission|agency|ministry|department|division|institut(?:e|es|ion)?|universit(?:y|ies)"
+    r"|hospitals?|cent(?:er|re|ers|res)|program(?:me)?|project|registry|library|libraries|research|declaration"
+    rf"|inc|ltd|llc|gmbh)(?!{_WORD_CHAR})|[&@]|[0-9]{{2}}|\)$",
+    re.IGNORECASE,
+)
+# "Declaration on Open Science": no person's name has these words in lower
+# case. "in" is left to the Dutch: "Jan in 't Veld" is a person.
+_GROUP_LINK = re.compile(
+    r"\s(?:of|on|for|the|and)\s|\sin\s(?!['’]t\s|de[nr]?\s|het\s)|^(?:[Oo]n [Bb]ehalf [Oo]f|[Ff]or [Tt]he)\s"
+)
+_SUFFIX_WORDS = r"Jr\.?|Sr\.?|2nd|3rd|4th|II|III|IV"
+_SUFFIX_LAST = re.compile(rf"(.+ .+?),? ({_SUFFIX_WORDS})")
+_SUFFIX_ONLY = re.compile(_SUFFIX_WORDS)
+# Words that belong with the family name that follows them: "van Gogh", "De La Cruz", "Al Rawahi"
+_PARTICLES = {
+    "van", "von", "der", "den", "de", "del", "della", "di", "da", "dos", "du", "la", "le",
+    "ter", "ten", "ibn", "al", "el", "st", "st.",
+}
+# Particles only in lower case. With a capital they are as often a name: "Wen Bin Wei", "Jong Do Seo".
+_LOWER_PARTICLES = {"bin", "do", "das"}
+# "Ortega y Gasset", "Costa e Silva", "Puig i Cadafalch": two family names joined
+_JOINS = {"y", "e", "i"}
+# In a Vietnamese name "Van" and "Le" are names, not particles: "Hung Van Nguyen"
+_VIETNAMESE = {
+    "nguyen", "tran", "le", "pham", "hoang", "huynh", "phan", "vu", "vo", "dang", "bui", "do", "ho", "ngo",
+    "duong", "ly", "dinh", "truong", "trinh", "doan", "luong", "dao", "cao", "lai", "lam", "mai", "thai",
+    "chu", "luu", "phung", "quach", "kieu", "trieu", "giang", "vuong", "chau", "thi",
+}
+# Family names of two letters that are often written in capitals: "Xiaopeng LI"
+_SHORT_FAMILY = frozenset(
+    "AI AN AO BA BI BO BU DO DU FU GE GO GU HA HE HO HU IM JI JO JU KE KI KO KU LA LE LI LO LU LV LY MA MI MO MU"
+    " NA NG NI NO OH OU PI PU QI QU RA RI RO RU SO SU TA TO TU UM VO VU WI WU XI XU YE YI YO YU ZU".split()
+)
+# The years a library adds after a name: "Martin, Gunther 1976-", "Austen, Jane, 1775-1817"
+_LIFE_DATES = re.compile(r",?\s*[0-9]{4}\s*[-–]\s*(?:[0-9]{4})?\.?$")
+
+
+def _fold(word: str) -> str:
+    """A word without its accents, in lower case."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", word) if not unicodedata.category(c).startswith("M"))
+    return plain.replace("đ", "d").replace("Đ", "d").lower()
+
+
+def _capitals(word: str, least: int, most: int) -> bool:
+    """Whether a word is nothing but `least` to `most` capital letters."""
+    return least <= len(word) <= most and all(unicodedata.category(c) == "Lu" for c in word)
+
+
+def _is_initials(word: str) -> bool:
+    """"P", "P.T." or "P.-T." as the first word of a name."""
+    return _capitals(re.sub(r"[.\-]", "", word), 1, 3)
+
+
+def _is_one_initial(word: str) -> bool:
+    """"K" or "K." """
+    return _capitals(word[:-1] if len(word) > 1 and word.endswith(".") else word, 1, 1)
+
+
+def _is_last_initials(word: str) -> bool:
+    """Initials as the last word: "P" in "Groth P", "JA" in "Smith JA", "E.A.".
+
+    Three capitals with no dots are read as a family name ("Eun Young LEE"),
+    and so are two that make a common one ("Xiaopeng LI").
+    """
+    if "." in word:
+        return _is_initials(word)
+    return _capitals(word, 1, 1) or (_capitals(word, 2, 2) and word not in _SHORT_FAMILY)
+
+
+def _is_particle(words: list, index: int) -> bool:
+    """Whether the word at `index` is a particle of the family name after it."""
+    word = words[index]
+    if word in _LOWER_PARTICLES:
+        return True
+    if word.lower() not in _PARTICLES:
+        return False
+    if word == word.lower():
+        return True
+    return not any(_fold(other) in _VIETNAMESE for i, other in enumerate(words) if i != index)
+
+
+def _is_et_al(name: str) -> bool:
+    """"et al.", which stands for the authors a record left out."""
+    return re.fullmatch(r"et\.? al\.?", name.strip(), re.IGNORECASE) is not None
+
+
+def _split_name(name: str) -> tuple[str, str, str]:
+    """(family, given, suffix) of a name as written. "Ludwig van Beethoven" is van Beethoven, Ludwig.
+
+    The whole name of a group, or of someone with one name, is the family part.
+    """
+    rest = " ".join(name.split())
+    if _GROUP_WORDS.search(rest) or _GROUP_LINK.search(rest):
+        return rest, "", ""
+    suffix = ""
+    jr = _SUFFIX_LAST.fullmatch(rest)
+    if jr:
+        rest, suffix = jr.groups()
+    if "," in rest:
+        family, *others = [part for part in (p.strip() for p in rest.split(",")) if part] or [""]
+        # BibTeX's order: "Jack, Jr., Clifford"
+        if len(others) > 1 and _SUFFIX_ONLY.fullmatch(others[0]):
+            suffix = others.pop(0)
+        return family, " ".join(others), suffix
+    words = rest.split(" ")
+    if len(words) == 1:
+        return rest, "", ""
+    # "Groth P" is family name first; in "J. K. LEE" the initials already came first
+    if _is_last_initials(words[-1]) and not _is_initials(words[0]):
+        # "Lakshmi K R": every initial at the end goes with the given names
+        first = len(words) - 1
+        while first > 1 and _is_one_initial(words[first - 1]):
+            first -= 1
+        return " ".join(words[:first]), " ".join(words[first:]), suffix
+    start = len(words) - 1
+    while start > 1:
+        if _is_particle(words, start - 1):
+            start -= 1
+        elif start > 2 and words[start - 1] in _JOINS:
+            start -= 2
+        else:
+            break
+    return " ".join(words[start:]), " ".join(words[:start]), suffix
+
+
+def _raw_name(author: dict) -> str:
+    """An author's name as Unpaywall holds it in one string, without a library's dates after it."""
+    return _LIFE_DATES.sub("", _plain_text(author.get("raw_author_name"))).strip(", ")
+
+
+def _export_authors(data: dict) -> list[tuple[str, str, str]]:
+    """The authors of a record as (family name, given name, suffix), in plain text.
+
+    A record gives an author either as a family and a given name (older
+    records) or as one string (see _split_name). A group, or someone with one
+    name, has only the first part. "et al." is not an author: see _authors_left_out.
     A comma at either end of a part is dropped: the exports put their own
     between the parts, and BibTeX refuses a name that ends in one.
     """
@@ -256,8 +415,19 @@ def _export_authors(data: dict) -> list[tuple[str, str]]:
             continue
         family, given = (_plain_text(a.get(part)).strip(", ") for part in ("family", "given"))
         if family or given:
-            people.append((family, given))
+            people.append((family or given, given if family else "", ""))
+            continue
+        raw = _raw_name(a)
+        if raw and not _is_et_al(raw):
+            parts = _split_name(raw)
+            if parts[0]:
+                people.append(parts)
     return people
+
+
+def _authors_left_out(data: dict) -> bool:
+    """Whether the record's list of authors ends in "et al." """
+    return any(isinstance(a, dict) and _is_et_al(_raw_name(a)) for a in (data.get("z_authors") or []))
 
 
 def _result_to_ris(data: dict) -> str:
@@ -272,8 +442,9 @@ def _result_to_ris(data: dict) -> str:
             lines.append(f"{tag}  - {text}")
 
     add("TI", data.get("title"))
-    for family, given in _export_authors(data):
-        add("AU", f"{family}, {given}" if family and given else family or given)
+    for parts in _export_authors(data):
+        # "Jack, Clifford, Jr.": the order RIS asks for
+        add("AU", ", ".join(p for p in parts if p))
     add("JO", data.get("journal_name"))
     add("PY", data.get("year"))
     add("DO", data.get("doi"))
@@ -346,13 +517,18 @@ def _bibtex_verbatim(text: str) -> str:
     return "".join(("%7B" if c == "{" else "%7D") if i in lone else c for i, c in enumerate(text))
 
 
-def _bibtex_name(family: str, given: str) -> str:
-    """"Family, Given" for a BibTeX author field.
+def _bibtex_name(family: str, given: str, suffix: str = "") -> str:
+    """"Family, Suffix, Given", the order BibTeX asks for.
 
-    A part that holds the word "and" is braced: BibTeX would otherwise read it
-    as the join between two authors.
+    A group, or anyone whose one name has several words, is braced: BibTeX
+    would otherwise split the name into first and last names, and into two
+    authors at any "and". A part of a person's name that holds the word "and"
+    is braced for the same reason.
     """
-    parts = [_bibtex_escape(p) for p in (family, given) if p]
+    if not given:
+        text = _bibtex_escape(family)
+        return f"{{{text}}}" if re.search(r"[\s,]", family) else text
+    parts = [_bibtex_escape(p) for p in (family, suffix, given) if p]
     return ", ".join(f"{{{p}}}" if re.search(r"(?:^|\s)and(?:\s|$)", p, re.IGNORECASE) else p for p in parts)
 
 
@@ -391,7 +567,7 @@ def _bibtex_keys(records: list[dict]) -> list[str]:
     keys = []
     for data in records:
         people = _export_authors(data)
-        family = people[0][0] or people[0][1] if people else ""
+        family = people[0][0] if people else ""
         year = _ascii_letters(str(data.get("year") or ""))
         base = (_ascii_letters(family)[:40] or "unknown") + (year or "nd")
         key, n = base, 0
@@ -415,7 +591,9 @@ def _result_to_bibtex(data: dict, key: Optional[str] = None) -> str:
     genre = (data.get("genre") or "").lower()
     bib_type = "article" if "journal" in genre else "misc"
 
-    authors = [_bibtex_name(family, given) for family, given in _export_authors(data)]
+    authors = [_bibtex_name(*parts) for parts in _export_authors(data)]
+    if authors and _authors_left_out(data):
+        authors.append("others")  # BibTeX's own word for "et al."
     fields = [
         ("title", _bibtex_escape(_plain_text(data.get("title")))),
         ("author", " and ".join(authors)),

@@ -19,6 +19,15 @@ Built with [FastMCP](https://github.com/modelcontextprotocol/python-sdk).
 - **Citation keys:** each entry has its own key, the first author's family name and the year in plain letters and digits (`Piwowar2018`). Entries that would share a key get `a`, `b`, `c`… after it, because BibTeX keeps only the first of two entries with the same key.
 - **RIS and BibTeX:** every value is written on one line, without HTML tags (`<i>`) or entities (`&amp;`).
 
+### Authors' names
+
+Unpaywall gives an author as one string, as the publisher wrote it (`Heather Piwowar`, `Groth P`, `van Vuuren, Mark`); older records give a family and a given name. Both are read.
+
+- **Results** show a name as Unpaywall holds it.
+- **Exports** write it family name first: `Piwowar, Heather`. Particles stay with the family name (`van der Waltman, Ludo`), a suffix is told apart (`King, Martin Luther, Jr.`), a group's name is kept whole, and `et al.` becomes BibTeX's `and others`.
+- **Limits:** a family name of two words with nothing joining them (`Federico García Lorca`) is exported under its last word, and a group with no telltale word in its name is read as a person.
+- Unpaywall no longer keeps its authors field up to date, so a record's authors can differ from the publisher's current list.
+
 ## What you get
 
 - Open-access status and OA type (gold, green, hybrid, bronze)
