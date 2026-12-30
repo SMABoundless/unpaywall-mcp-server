@@ -135,6 +135,15 @@ async def _get(url: str, params: dict = None) -> dict:
         return resp.json()
 
 
+def _failure(e: Exception) -> str:
+    """What to tell the user when a request failed for a reason other than an HTTP error status."""
+    if isinstance(e, httpx.TimeoutException):
+        # httpx gives a timeout no message of its own
+        return "Error: Unpaywall did not answer in time. Try again shortly."
+    # A dropped connection can come without a message too
+    return f"Error: {str(e) or type(e).__name__}"
+
+
 # ── DOIs ───────────────────────────────────────────────────────────────────
 #
 # A DOI goes into the address of the request, so it is read and checked first.
@@ -768,7 +777,7 @@ async def unpaywall_lookup(doi: str) -> str:
         return _without_email(f"Unpaywall API error: {e.response.status_code} — {e.response.text}")
     except Exception as e:
         _forget_results()
-        return _without_email(f"Error: {str(e)}")
+        return _without_email(_failure(e))
 
 
 @mcp.tool()
@@ -821,7 +830,7 @@ async def unpaywall_search(
         return _without_email(f"Unpaywall API error: {e.response.status_code} — {e.response.text}")
     except Exception as e:
         _forget_results()
-        return _without_email(f"Error: {str(e)}")
+        return _without_email(_failure(e))
 
 
 @mcp.tool()
